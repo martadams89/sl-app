@@ -22,8 +22,7 @@ from jinja2 import FileSystemLoader, Environment, select_autoescape
 from sqlalchemy import orm, or_
 from sqlalchemy import text, desc, CheckConstraint, Index, Column
 from sqlalchemy.dialects.postgresql import TSVECTOR
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import deferred
+from sqlalchemy.orm import declarative_base, deferred
 from sqlalchemy.orm.exc import ObjectDeletedError
 from sqlalchemy.sql import and_
 from sqlalchemy_utils import ArrowType
@@ -53,6 +52,9 @@ from app.utils import (
 )
 
 Base = declarative_base()
+# Models use plain (non-Mapped[]) type annotations; keep them out of the
+# SQLAlchemy 2.x annotated-declarative mapping.
+Base.__allow_unmapped__ = True
 
 PADDLE_SUBSCRIPTION_GRACE_DAYS = 14
 _PARTNER_SUBSCRIPTION_GRACE_DAYS = 14
@@ -60,6 +62,8 @@ _PARTNER_SUBSCRIPTION_GRACE_DAYS = 14
 
 class TSVector(sa.types.TypeDecorator):
     impl = TSVECTOR
+    # No state of its own: statements using it can be cached
+    cache_ok = True
 
 
 class ModelMixin(object):
@@ -80,7 +84,10 @@ class ModelMixin(object):
 
     @classmethod
     def get(cls, id):
-        return Session.query(cls).get(id)
+        # SQLAlchemy warns (and may raise in a future release) on a None identity
+        if id is None:
+            return None
+        return Session.get(cls, id)
 
     @classmethod
     def get_by(cls, **kw):
@@ -300,10 +307,14 @@ class JobPriority(EnumE):
 
 class IntEnumType(sa.types.TypeDecorator):
     impl = sa.Integer
+    # Lets SQLAlchemy cache the statements using this type. Its cache key is built
+    # from the attributes named after the __init__ arguments, so the enum class must
+    # be stored as `enumtype` for two IntEnumType of different enums not to collide.
+    cache_ok = True
 
     def __init__(self, enumtype, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._enum_type = enumtype
+        self.enumtype = enumtype
 
     def process_bind_param(self, enum_obj, dialect):
         if enum_obj is None:
@@ -313,7 +324,7 @@ class IntEnumType(sa.types.TypeDecorator):
     def process_result_value(self, enum_value, dialect):
         if enum_value is None:
             return None
-        return self._enum_type(enum_value)
+        return self.enumtype(enum_value)
 
 
 @dataclasses.dataclass
@@ -1081,13 +1092,6 @@ class User(Base, ModelMixin, UserMixin, PasswordOracle):
     def has_custom_domain(self):
         return CustomDomain.filter_by(user_id=self.id, verified=True).count() > 0
 
-    def custom_domains(self) -> List["CustomDomain"]:
-        return (
-            CustomDomain.filter_by(user_id=self.id, verified=True)
-            .order_by(CustomDomain.id.asc())
-            .all()
-        )
-
     def available_domains_for_random_alias(
         self, alias_options: Optional[AliasOptions] = None
     ) -> List[Tuple[bool, str]]:
@@ -1708,7 +1712,9 @@ class Alias(Base, ModelMixin):
 
     # have I been pwned
     hibp_last_check = sa.Column(ArrowType, default=None, index=True)
-    hibp_breaches = orm.relationship("Hibp", secondary="alias_hibp")
+    hibp_breaches = orm.relationship(
+        "Hibp", secondary="alias_hibp", overlaps="breached_aliases"
+    )
 
     # to use Postgres full text search. Only applied on "note" column for now
     # this is a generated Postgres column
@@ -1807,7 +1813,7 @@ class Alias(Base, ModelMixin):
         last_email_log_id UPDATE.
         """
         Session.execute(
-            "SELECT id FROM alias WHERE id = :alias_id FOR UPDATE",
+            text("SELECT id FROM alias WHERE id = :alias_id FOR UPDATE"),
             {"alias_id": alias_id},
         )
 
@@ -1880,7 +1886,7 @@ class Alias(Base, ModelMixin):
             email=new_alias.email,
             note=new_alias.note,
             enabled=True,
-            created_at=int(new_alias.created_at.timestamp),
+            created_at=int(new_alias.created_at.int_timestamp),
         )
         EventDispatcher.send_event(user, EventContent(alias_created=event))
         emit_alias_audit_log(
@@ -2343,7 +2349,11 @@ class EmailLog(Base, ModelMixin):
     refused_email = orm.relationship("RefusedEmail")
     forward = orm.relationship(Contact)
 
-    contact = orm.relationship(Contact, backref="email_logs")
+    contact = orm.relationship(
+        Contact,
+        backref=orm.backref("email_logs", overlaps="forward"),
+        overlaps="forward",
+    )
     alias = orm.relationship(Alias)
     mailbox = orm.relationship("Mailbox", lazy="joined", foreign_keys=[mailbox_id])
     user = orm.relationship(User)
@@ -2382,7 +2392,9 @@ class EmailLog(Base, ModelMixin):
         email_log = super().create(*args, **kwargs)
         Session.flush()
         if "alias_id" in kwargs:
-            sql = "UPDATE alias SET last_email_log_id = :el_id WHERE id = :alias_id"
+            sql = text(
+                "UPDATE alias SET last_email_log_id = :el_id WHERE id = :alias_id"
+            )
             Session.execute(
                 sql, {"el_id": email_log.id, "alias_id": kwargs["alias_id"]}
             )
@@ -3268,7 +3280,7 @@ class AliasMailbox(Base, ModelMixin):
         sa.ForeignKey(Mailbox.id, ondelete="cascade"), nullable=False, index=True
     )
 
-    alias = orm.relationship(Alias)
+    alias = orm.relationship(Alias, overlaps="_mailboxes")
 
 
 class AliasHibp(Base, ModelMixin):
@@ -3285,10 +3297,22 @@ class AliasHibp(Base, ModelMixin):
     )
 
     alias = orm.relationship(
-        "Alias", backref=orm.backref("alias_hibp", cascade="all, delete-orphan")
+        "Alias",
+        backref=orm.backref(
+            "alias_hibp",
+            cascade="all, delete-orphan",
+            overlaps="breached_aliases,hibp_breaches",
+        ),
+        overlaps="breached_aliases,hibp_breaches",
     )
     hibp = orm.relationship(
-        "Hibp", backref=orm.backref("alias_hibp", cascade="all, delete-orphan")
+        "Hibp",
+        backref=orm.backref(
+            "alias_hibp",
+            cascade="all, delete-orphan",
+            overlaps="breached_aliases,hibp_breaches",
+        ),
+        overlaps="breached_aliases,hibp_breaches",
     )
 
 
@@ -4182,7 +4206,7 @@ class SyncEvent(Base, ModelMixin):
                 args["taken_older_than"] = allow_taken_older_than.datetime
             sql_taken_condition = "({})".format(" OR ".join(taken_condition))
             sql = f"UPDATE sync_event SET taken_time = :taken_time WHERE id = :sync_event_id AND {sql_taken_condition}"
-            res = Session.execute(sql, args)
+            res = Session.execute(text(sql), args)
             Session.commit()
         except ObjectDeletedError:
             return False
@@ -4198,7 +4222,8 @@ class SyncEvent(Base, ModelMixin):
         Rows locked by other workers are skipped, so concurrent workers never claim the same event
         nor wait for each other. Returns the claimed events ordered by id.
         """
-        sql = """
+        sql = text(
+            """
             UPDATE sync_event SET taken_time = :now
             WHERE id IN (
                 SELECT id FROM sync_event
@@ -4211,6 +4236,7 @@ class SyncEvent(Base, ModelMixin):
             )
             RETURNING id
         """
+        )
         res = Session.execute(
             sql,
             {
