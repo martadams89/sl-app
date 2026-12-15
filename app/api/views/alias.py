@@ -5,7 +5,7 @@ from flask import g
 from flask import jsonify
 from flask import request
 
-from app import alias_utils, alias_delete
+from app import alias_utils, alias_delete, config
 from app.alias_audit_log_utils import emit_alias_audit_log, AliasAuditLogAction
 from app.alias_mailbox_utils import set_mailboxes_for_alias
 from app.api.base import api_bp, require_api_auth
@@ -418,6 +418,12 @@ def get_alias_contacts_route(alias_id):
 
 @api_bp.route("/aliases/<int:alias_id>/contacts", methods=["POST"])
 @require_api_auth
+@limiter.shared_limit(
+    # callable so tests can override the limit
+    lambda: config.CONTACT_CREATION_LIMIT,
+    scope="contact_creation",
+    key_func=lambda: f"userid:{g.user.id}",
+)
 def create_contact_route(alias_id):
     """
     Create contact for an alias
