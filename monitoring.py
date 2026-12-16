@@ -1,13 +1,16 @@
 import configparser
+import functools
 import os
 import subprocess
+from datetime import datetime, timezone
 from time import sleep
-from typing import List, Dict
+from typing import Callable, Dict, List
 
 import arrow
+from sl_pgp import PgpException, parse_key
 from sqlalchemy import text
 
-from app import metrics
+from app import config, metrics
 from app.models import JobState
 from app.config import JOB_MAX_ATTEMPTS, JOB_TAKEN_RETRY_WAIT_MINS
 from app.db import Session
@@ -34,9 +37,63 @@ def get_newrelic_license() -> str:
     if nr_file is None:
         raise Exception(f"{_NR_CONFIG_FILE_LOCATION_VAR} not defined")
 
-    config = configparser.ConfigParser()
-    config.read(nr_file)
-    return config["newrelic"]["license_key"]
+    parser = configparser.ConfigParser()
+    parser.read(nr_file)
+    return parser["newrelic"]["license_key"]
+
+
+_PGP_KEY_EXPIRY_METRIC = "Custom/pgp_sender_key_seconds_until_expiry"
+
+
+@functools.cache
+def _signer_key_expiration() -> datetime | None:
+    """Return when the PGP sender key stops being usable for signing.
+
+    The key is fixed for the life of the process, so it is parsed once and the
+    outcome cached, failures included: later ticks neither re-parse nor repeat
+    the log line. The earliest of the primary key expiry and the latest expiry
+    among signing subkeys is used. ``None`` means "nothing to report": no key
+    configured, a key that never expires, or an unparsable key.
+    """
+    armored = config.PGP_SENDER_PRIVATE_KEY
+    if not armored:
+        LOG.d("No PGP_SENDER_PRIVATE_KEY configured, no expiry gauge")
+        return None
+
+    try:
+        info = parse_key(armored)
+        candidates: list[int | None] = [info.expiration_time]
+        signing_subkeys = [s for s in info.subkeys if s.capabilities.can_sign]
+        if signing_subkeys:
+            # Signing works as long as one signing subkey is valid.
+            subkey_expiries = [s.expiration_time for s in signing_subkeys]
+            candidates.append(None if None in subkey_expiries else max(subkey_expiries))
+        expiries = [e for e in candidates if e is not None]
+    except PgpException as e:
+        LOG.e(f"Could not read the expiry of the PGP sender key: {e!r}")
+        return None
+
+    if not expiries:
+        LOG.i("PGP sender key never expires, no expiry gauge")
+        return None
+
+    return datetime.fromtimestamp(min(expiries), tz=timezone.utc)
+
+
+@metrics.background_task
+def log_pgp_signer_key_expiration() -> None:
+    """Publish the seconds left before the PGP sender key expires.
+
+    Negative once expired. Never raises: the monitoring loop must survive.
+    """
+    try:
+        expires_at = _signer_key_expiration()
+        if expires_at is None:
+            return
+        seconds_left = (expires_at - datetime.now(timezone.utc)).total_seconds()
+        metrics.set_gauge(_PGP_KEY_EXPIRY_METRIC, seconds_left)
+    except Exception as e:
+        LOG.e(f"Could not publish the PGP sender key expiry gauge: {e!r}")
 
 
 @metrics.background_task
@@ -194,20 +251,47 @@ def log_failed_jobs():
     metrics.record_metric("Custom/failed_jobs", failed_jobs)
 
 
+def enabled_collectors() -> list[Callable[[], None]]:
+    """Collectors to run each tick, filtered by the MONITOR_* config flags."""
+    groups: list[tuple[bool, list[Callable[[], None]]]] = [
+        (config.MONITOR_POSTFIX, [log_postfix_metrics]),
+        (
+            config.MONITOR_DB_CONNECTIONS,
+            [log_nb_db_connection, log_nb_db_connection_by_app_name],
+        ),
+        (
+            config.MONITOR_SYNC_EVENTS,
+            [
+                log_pending_to_process_events,
+                log_events_pending_dead_letter,
+                log_failed_events,
+            ],
+        ),
+        (config.MONITOR_JOBS, [log_jobs_to_run, log_failed_jobs]),
+        (config.MONITOR_PGP_SIGNER_KEY, [log_pgp_signer_key_expiration]),
+    ]
+    return [fn for enabled, fns in groups if enabled for fn in fns]
+
+
 if __name__ == "__main__":
-    exporter = MetricExporter(get_newrelic_license())
+    collectors = enabled_collectors()
+    # Only build the exporter when needed: it requires the Upcloud credentials
+    # and the New Relic config file, and raises at startup without them.
+    exporter = (
+        MetricExporter(get_newrelic_license()) if config.MONITOR_UPCLOUD_DB else None
+    )
+    LOG.i(
+        "Monitoring enabled for: %s%s",
+        [fn.__name__ for fn in collectors],
+        " + upcloud db" if exporter else "",
+    )
     while True:
-        log_postfix_metrics()
-        log_nb_db_connection()
-        log_pending_to_process_events()
-        log_events_pending_dead_letter()
-        log_failed_events()
-        log_nb_db_connection_by_app_name()
-        log_jobs_to_run()
-        log_failed_jobs()
+        for collector in collectors:
+            collector()
         Session.close()
 
-        exporter.run()
+        if exporter is not None:
+            exporter.run()
 
         # 1 min
         sleep(60)
