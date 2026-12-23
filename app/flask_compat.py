@@ -40,6 +40,15 @@ class SLResponse(flask.Response):
 
     autocorrect_location_header = True
 
+    def get_wsgi_headers(self, environ):
+        headers = super().get_wsgi_headers(environ)
+        location = self.headers.get("Location")
+        # Werkzeug >= 2.3 rewrites "scheme:///path" to "scheme:/path" (no host),
+        # which prevents the SimpleLogin app from matching its deep link.
+        if location and location.startswith("auth.simplelogin:///"):
+            headers["Location"] = location
+        return headers
+
 
 def apply_flask_compat(app: flask.Flask):
     app.json = SLJSONProvider(app)
